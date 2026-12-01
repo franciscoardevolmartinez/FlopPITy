@@ -2,6 +2,7 @@ import json
 import os
 import glob
 import shutil
+import tempfile
 import warnings
 
 import cloudpickle as pickle
@@ -95,8 +96,25 @@ class RetrievalOutput:
 
     def write_checkpoint(self, retrieval, filename="retrieval.pkl"):
         path = self.checkpoint_path(filename)
-        with open(path, "wb") as file:
-            pickle.dump(retrieval, file)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(filename)}.",
+            suffix=".tmp",
+            dir=os.path.dirname(path),
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as file:
+                pickle.dump(retrieval, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary_path, path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+            raise
         return path
 
     def write_round_data(

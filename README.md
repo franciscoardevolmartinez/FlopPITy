@@ -87,10 +87,24 @@ R.get_obs(
 
 If resolving power is omitted, FlopPITy estimates it from wavelength spacing
 and warns because oversampling or rebinning can make that estimate differ from
-instrumental resolution. Each selected branch produces 64 features and their
-summaries are fused to 128. The branches and fusion layer are trained jointly
-with the NSF and continued across SNPE rounds. With PCA, FlopPITy uses one MLP
+instrumental resolution. Each selected branch produces 64 features. By
+default, those summaries are concatenated directly and layer-normalized, so
+one observation gives the posterior 64 conditioning features and `N`
+observations give it `64N`. The branches and posterior estimator are trained
+jointly and continued across SNPE rounds. With PCA, FlopPITy uses one MLP
 because PCA components no longer preserve wavelength locality.
+
+The previous learned projection remains available explicitly, with a
+configurable output dimension:
+
+```python
+R.embedding(mode="projected", output=128)
+```
+
+Saved retrievals and setup logs made with the projected architecture continue
+to load with that architecture. FlopPITy also warns before training when
+`N * hidden` is smaller than twice the number of retrieval parameters, where
+`N` is the number of observations.
 
 Without this call, FlopPITy uses SBI's identity embedding and passes the
 processed spectrum directly to the density estimator.

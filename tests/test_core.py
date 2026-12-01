@@ -6,6 +6,7 @@ import json
 import inspect
 import sys
 import types
+import warnings
 import numpy as np
 import torch
 from torch.distributions import Normal
@@ -227,7 +228,8 @@ class TestHelpers(unittest.TestCase):
                 "hidden": 64,
                 "channels": [16, 32, 64],
                 "pooling_bins": 8,
-                "output": 128,
+                "mode": "concatenate",
+                "output": None,
                 "mlp_below": 500,
                 "cnn_above": 1500,
                 "resolving_power_cut": 1000.0,
@@ -235,6 +237,7 @@ class TestHelpers(unittest.TestCase):
         )
         self.assertEqual(embedding_net.segment_names, ("short", "long"))
         self.assertEqual(embedding_net.branch_types, ("mlp", "cnn"))
+        self.assertEqual(embedding_net.output_features, 128)
         self.assertEqual(embedded.shape, (3, 128))
 
     def test_embedding_uses_length_and_resolving_power_policy(self):
@@ -286,7 +289,9 @@ class TestHelpers(unittest.TestCase):
             {"channels": (16, 32)},
             {"channels": (15, 32, 64)},
             {"pooling_bins": 0},
-            {"output": 0},
+            {"mode": "invalid"},
+            {"output": 128},
+            {"mode": "projected", "output": 0},
             {"mlp_below": 1501, "cnn_above": 1500},
             {"resolving_power_cut": 0},
         ):
@@ -315,7 +320,128 @@ class TestHelpers(unittest.TestCase):
             retrieval.density_builder()
 
         embedding_net = builder.call_args.kwargs["embedding_net"]
-        self.assertEqual(embedding_net(torch.ones((4, 9))).shape, (4, 128))
+        self.assertEqual(embedding_net(torch.ones((4, 9))).shape, (4, 64))
+
+    def test_projected_embedding_remains_available_with_configurable_output(self):
+        retrieval = Retrieval(lambda obs, pars: {}).embedding(
+            mode="projected", output=37
+        )
+        retrieval.obs = {
+            "spectrum": np.column_stack(
+                (np.linspace(1, 2, 9), np.ones(9), np.ones(9))
+            )
+        }
+        retrieval.observation_resolving_power = {"spectrum": 100}
+        retrieval.observation_resolving_power_source = {"spectrum": "explicit"}
+
+        embedding_net = retrieval._build_embedding_net()
+
+        self.assertEqual(embedding_net.mode, "projected")
+        self.assertEqual(embedding_net.output_features, 37)
+        self.assertEqual(embedding_net(torch.ones((4, 9))).shape, (4, 37))
+
+    def test_embedding_warns_when_hidden_is_less_than_twice_parameter_count(self):
+        retrieval = Retrieval(lambda obs, pars: {}).embedding(hidden=3)
+        retrieval.parameters = {f"p{i}": {} for i in range(2)}
+        retrieval.obs = {
+            "spectrum": np.column_stack(
+                (np.linspace(1, 2, 9), np.ones(9), np.ones(9))
+            )
+        }
+        retrieval.observation_resolving_power = {"spectrum": 100}
+        retrieval.observation_resolving_power_source = {"spectrum": "explicit"}
+        retrieval.prior = types.SimpleNamespace(
+            base_dist=types.SimpleNamespace(
+                low=torch.zeros((1, 2)),
+                high=torch.ones((1, 2)),
+            )
+        )
+
+        with patch(
+            "sbi.neural_nets.posterior_nn", return_value="density"
+        ), patch("sbi.inference.SNPE_C"), self.assertWarnsRegex(
+            RuntimeWarning, "N\\*hidden=1\\*3=3.*twice.*4"
+        ):
+            retrieval.density_builder()
+
+    def test_embedding_width_warning_uses_all_observations(self):
+        retrieval = Retrieval(lambda obs, pars: {}).embedding(hidden=3)
+        retrieval.parameters = {f"p{i}": {} for i in range(3)}
+        retrieval.obs = {
+            name: np.column_stack(
+                (np.linspace(1, 2, 9), np.ones(9), np.ones(9))
+            )
+            for name in ("first", "second")
+        }
+        retrieval.observation_resolving_power = {"first": 100, "second": 100}
+        retrieval.observation_resolving_power_source = {
+            "first": "explicit",
+            "second": "explicit",
+        }
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            retrieval._warn_if_embedding_width_is_small()
+
+        self.assertEqual(caught, [])
+
+    def test_embedding_save_load_preserves_forward_prediction(self):
+        import tempfile
+        import os
+
+        retrieval = Retrieval(lambda obs, pars: {}).embedding()
+        retrieval.obs = {
+            "short": np.column_stack(
+                (np.linspace(1, 2, 17), np.ones(17), np.ones(17))
+            ),
+            "long": np.column_stack(
+                (np.linspace(2, 5, 1600), np.ones(1600), np.ones(1600))
+            ),
+        }
+        retrieval.observation_resolving_power = {"short": 100, "long": 2000}
+        retrieval.observation_resolving_power_source = {
+            "short": "explicit",
+            "long": "explicit",
+        }
+        retrieval.embedding_net = retrieval._build_embedding_net().eval()
+        inputs = torch.randn((2, 1617))
+        expected = retrieval.embedding_net(inputs).detach()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "retrieval.pkl")
+            retrieval.save(path)
+            loaded = Retrieval.load(path)
+
+        actual = loaded.embedding_net(inputs).detach()
+        self.assertEqual(loaded.embedding_net.branch_types, ("mlp", "cnn"))
+        self.assertEqual(actual.shape, (2, 128))
+        torch.testing.assert_close(actual, expected)
+
+    def test_legacy_saved_embedding_remains_projected_when_loaded(self):
+        import tempfile
+        import os
+
+        retrieval = Retrieval(lambda obs, pars: {}).embedding(mode="projected")
+        retrieval.obs = {
+            "spectrum": np.column_stack(
+                (np.linspace(1, 2, 9), np.ones(9), np.ones(9))
+            )
+        }
+        retrieval.observation_resolving_power = {"spectrum": 100}
+        retrieval.observation_resolving_power_source = {"spectrum": "explicit"}
+        retrieval.embedding_net = retrieval._build_embedding_net().eval()
+        retrieval.embedding_config.pop("mode")
+        inputs = torch.randn((2, 9))
+        expected = retrieval.embedding_net(inputs).detach()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "legacy_retrieval.pkl")
+            retrieval.save(path)
+            loaded = Retrieval.load(path)
+
+        self.assertEqual(loaded.embedding_config["mode"], "projected")
+        self.assertEqual(loaded.embedding_net(inputs).shape, (2, 128))
+        torch.testing.assert_close(loaded.embedding_net(inputs), expected)
 
     def test_density_builder_uses_identity_embedding_by_default(self):
         retrieval = Retrieval(lambda obs, pars: {})
@@ -1861,6 +1987,144 @@ log = false
         self.assertFalse(hasattr(loaded, "thetas"))
         self.assertEqual(loaded.completed_rounds, 0)
 
+    def test_atomic_checkpoint_failure_preserves_previous_checkpoint(self):
+        import tempfile
+        import os
+
+        class UnpicklableCheckpoint:
+            def __getstate__(self):
+                raise RuntimeError("deliberate checkpoint failure")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = RetrievalOutput(tmpdir)
+            original = Retrieval(flat_simulator, obs_type="trans")
+            original.completed_rounds = 3
+            path = output.write_checkpoint(original)
+
+            with self.assertRaisesRegex(RuntimeError, "deliberate"):
+                output.write_checkpoint(UnpicklableCheckpoint())
+
+            loaded = Retrieval.load(path)
+            temporary_files = [
+                name for name in os.listdir(tmpdir) if name.endswith(".tmp")
+            ]
+
+        self.assertEqual(loaded.completed_rounds, 3)
+        self.assertEqual(temporary_files, [])
+
+    def test_failed_posterior_sampling_keeps_completed_round_resumable(self):
+        import tempfile
+        import os
+
+        retrieval = Retrieval(flat_simulator, obs_type="trans")
+        retrieval.default_obs = np.array([[0.5, 0.5]])
+        retrieval.parameters = {
+            "level": {
+                "min": 0,
+                "max": 1,
+                "log": False,
+                "post_processing": False,
+                "universal": True,
+            }
+        }
+        retrieval.completed_rounds = 0
+        retrieval.posteriors = []
+        retrieval.proposals = [DummyProposal(0.1)]
+        retrieval.prior = DummyProposal(0.1)
+        retrieval.posterior_estimator = object()
+        retrieval.inference = types.SimpleNamespace(
+            _summary={"best_validation_loss": 0.25}
+        )
+        theta = torch.tensor([[0.1], [0.2]])
+        x = torch.tensor([[0.4, 0.5], [0.6, 0.7]])
+        loaded_during_sampling = []
+
+        def identity_preprocessing(self, value, **kwargs):
+            _ = kwargs
+            return value
+
+        def build_dummy_posterior(self):
+            self.posterior = DummyProposal(0.9)
+
+        def fail_after_loading_checkpoint(self, output_dir, posterior, round_index):
+            _ = posterior, round_index
+            checkpoint = os.path.join(output_dir, "retrieval.pkl")
+            loaded_during_sampling.append(Retrieval.load(checkpoint))
+            raise RuntimeError("deliberate sample-generation failure")
+
+        common_patches = (
+            patch.object(
+                Retrieval,
+                "generate_training_data",
+                return_value=(theta, x),
+            ),
+            patch.object(Retrieval, "_save_round_data"),
+            patch.object(Retrieval, "_save_sbi_data"),
+            patch.object(Retrieval, "do_preprocessing", identity_preprocessing),
+            patch.object(Retrieval, "train"),
+            patch.object(Retrieval, "get_posterior", build_dummy_posterior),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with common_patches[0], common_patches[1], common_patches[2], \
+                common_patches[3], common_patches[4], common_patches[5], \
+                patch.object(
+                    Retrieval,
+                    "_save_posterior_samples",
+                    fail_after_loading_checkpoint,
+                ):
+                with self.assertRaisesRegex(RuntimeError, "sample-generation"):
+                    retrieval.run(
+                        resume=True,
+                        n_rounds=1,
+                        output_dir=tmpdir,
+                        save_posterior_samples=True,
+                    )
+
+            checkpoint = os.path.join(tmpdir, "retrieval.pkl")
+            self.assertTrue(os.path.exists(checkpoint))
+            self.assertFalse(
+                os.path.exists(
+                    os.path.join(tmpdir, "posterior_samples_round_1.txt")
+                )
+            )
+            loaded = Retrieval.load(checkpoint)
+
+            self.assertEqual(len(loaded_during_sampling), 1)
+            self.assertEqual(loaded_during_sampling[0].completed_rounds, 1)
+            self.assertEqual(len(loaded_during_sampling[0].posteriors), 1)
+            self.assertEqual(loaded.completed_rounds, 1)
+            self.assertEqual(len(loaded.posteriors), 1)
+            self.assertEqual(len(loaded.proposals), 2)
+            self.assertEqual(loaded.loss_val, 0.25)
+
+            resumed_generate = patch.object(
+                Retrieval,
+                "generate_training_data",
+                return_value=(theta, x),
+            )
+            with resumed_generate as generate_mock, \
+                patch.object(Retrieval, "_save_round_data"), \
+                patch.object(Retrieval, "_save_sbi_data"), \
+                patch.object(
+                    Retrieval, "do_preprocessing", identity_preprocessing
+                ), \
+                patch.object(Retrieval, "train"), \
+                patch.object(
+                    Retrieval, "get_posterior", build_dummy_posterior
+                ):
+                loaded.run(
+                    resume=True,
+                    n_rounds=1,
+                    output_dir=tmpdir,
+                    save_posterior_samples=False,
+                )
+
+            self.assertEqual(generate_mock.call_args.kwargs["r"], 1)
+            self.assertEqual(loaded.completed_rounds, 2)
+            self.assertEqual(len(loaded.posteriors), 2)
+            self.assertEqual(len(loaded.proposals), 3)
+
     def test_output_manager_round_data_npz_round_trip_preserves_keys(self):
         import tempfile
         import os
@@ -2194,7 +2458,8 @@ log = false
                 "hidden": 64,
                 "channels": [16, 32, 64],
                 "pooling_bins": 8,
-                "output": 128,
+                "mode": "concatenate",
+                "output": None,
                 "mlp_below": 500,
                 "cnn_above": 1500,
                 "resolving_power_cut": 1000.0,
@@ -2648,6 +2913,7 @@ log = false
                 "hidden": 48,
                 "channels": [16, 32, 64],
                 "pooling_bins": 8,
+                "mode": "projected",
                 "output": 64,
                 "mlp_below": 500,
                 "cnn_above": 1500,

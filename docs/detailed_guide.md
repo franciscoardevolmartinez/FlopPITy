@@ -580,20 +580,38 @@ oversampled or rebinned.
 
 The defaults are an MLP with one 64-unit layer and a position-aware CNN with
 channels `(16, 32, 64)`, kernels `(9, 7, 5)`, a dilated residual block, and
-eight-bin average and maximum pooling. Every observation produces 64 features;
-the separate summaries are concatenated and fused into 128. Separate branches
-prevent convolution across instrument joins or gaps represented as separate
-observation files.
+eight-bin average and maximum pooling. Every observation produces 64 features.
+The default `mode="concatenate"` concatenates those outputs directly and then
+applies `LayerNorm(64 * N)`, where `N` is the number of observations. There is
+no dense fusion layer in this mode: one observation therefore supplies 64
+conditioning features to the posterior flow, two supply 128, and so on.
+Separate branches prevent convolution across instrument joins or gaps
+represented as separate observation files.
 
-The optional `depth`, `hidden`, `channels`, `pooling_bins`, `output`,
+The earlier learned fusion architecture is retained as an explicit option:
+
+```python
+R.embedding(mode="projected", output=128)
+```
+
+Projected mode applies `Linear(64 * N, output)`, `SiLU`, and
+`LayerNorm(output)`. Its `output` dimension is configurable. Setup logs and
+saved retrievals created before the mode option existed are interpreted as
+projected embeddings, preserving their original architecture during loading
+and inference.
+
+The optional `depth`, `hidden`, `channels`, `pooling_bins`, `mode`,
 `mlp_below`, `cnn_above`, and `resolving_power_cut` arguments adjust the
-architectures and selection boundaries. If PCA is enabled, FlopPITy uses one
-MLP over the PCA components because PCA removes wavelength locality and
-observation boundaries. SNPE jointly trains the selected branches, fusion
-layer, and posterior estimator, retaining their weights as simulations
-accumulate across rounds. Treat the embedding as a model choice: compare it
-against the identity baseline on held-out synthetic observations and across
-multiple training seeds.
+architectures and selection boundaries; `output` applies only to projected
+mode. If `N * hidden` is smaller than twice the number of retrieval parameters,
+where `N` is the number of observations, FlopPITy emits a warning before
+building the posterior. If PCA is enabled,
+FlopPITy uses one MLP over the PCA components because PCA removes wavelength
+locality and observation boundaries. SNPE jointly trains the selected branches
+and posterior estimator (plus the fusion layer in projected mode), retaining
+their weights as simulations accumulate across rounds. Treat the embedding as
+a model choice: compare it against the identity baseline on held-out synthetic
+observations and across multiple training seeds.
 
 With the default `training_device="auto"`, the embedding and density estimator
 are moved together to the selected GPU. Simulations and accumulated training

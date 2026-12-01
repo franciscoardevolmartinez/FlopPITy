@@ -149,6 +149,7 @@ class _SegmentedAutoEmbedding(torch.nn.Module):
         hidden,
         channels,
         pooling_bins,
+        mode,
         output,
         mlp_below,
         cnn_above,
@@ -161,6 +162,7 @@ class _SegmentedAutoEmbedding(torch.nn.Module):
         self.branch_types = []
         self.branch_parameter_counts = []
         self.branch_selection = []
+        self.mode = mode
 
         for name, length in zip(self.segment_names, self.segment_lengths):
             mlp = _FullyConnectedEmbedding(depth, hidden, input_features=length)
@@ -201,11 +203,17 @@ class _SegmentedAutoEmbedding(torch.nn.Module):
         self.branch_types = tuple(self.branch_types)
         self.branch_parameter_counts = tuple(self.branch_parameter_counts)
         self.branch_selection = tuple(self.branch_selection)
-        self.fusion = torch.nn.Sequential(
-            torch.nn.Linear(hidden * len(self.branches), output),
-            torch.nn.SiLU(),
-            torch.nn.LayerNorm(output),
-        )
+        concatenated_features = hidden * len(self.branches)
+        if mode == "concatenate":
+            self.output_features = concatenated_features
+            self.fusion = torch.nn.LayerNorm(concatenated_features)
+        else:
+            self.output_features = output
+            self.fusion = torch.nn.Sequential(
+                torch.nn.Linear(concatenated_features, output),
+                torch.nn.SiLU(),
+                torch.nn.LayerNorm(output),
+            )
 
     @staticmethod
     def _parameter_count(module):
@@ -319,6 +327,14 @@ class Retrieval:
             getattr(self, "log_flux_floor", 1e-20), "log_flux_floor"
         )
         self.embedding_config = getattr(self, "embedding_config", None)
+        if (
+            isinstance(self.embedding_config, dict)
+            and "mode" not in self.embedding_config
+        ):
+            # Pickles created before embedding modes existed used the projected
+            # architecture. The already-pickled modules are left untouched, and
+            # the migrated config ensures any later rebuild remains projected.
+            self.embedding_config["mode"] = "projected"
         self.observation_resolving_power = getattr(
             self, "observation_resolving_power", {}
         )
@@ -360,6 +376,11 @@ class Retrieval:
         retrieval.preprocessing = setup.get("retrieval", {}).get("preprocessing")
         embedding_config = setup.get("retrieval", {}).get("embedding")
         if embedding_config is not None:
+            embedding_config = copy.deepcopy(embedding_config)
+            # Setup logs written before embedding modes existed always used the
+            # learned projection. Preserve that architecture when reconstructing
+            # an older retrieval instead of adopting the new default silently.
+            embedding_config.setdefault("mode", "projected")
             retrieval.embedding(**embedding_config)
 
         observation_paths = cls._setup_observation_paths(setup)
@@ -831,6 +852,7 @@ class Retrieval:
 
         training_device = self._resolve_training_device(training_device)
         self.training_device = training_device
+        self._warn_if_embedding_width_is_small()
         self.embedding_net = self._build_embedding_net()
         density = posterior_nn(
             model=flow,
@@ -866,7 +888,8 @@ class Retrieval:
         hidden=64,
         channels=(16, 32, 64),
         pooling_bins=8,
-        output=128,
+        mode="concatenate",
+        output=None,
         mlp_below=500,
         cnn_above=1500,
         resolving_power_cut=1000,
@@ -876,10 +899,14 @@ class Retrieval:
         Observations shorter than ``mlp_below`` use an MLP, observations longer
         than ``cnn_above`` use a position-aware 1D CNN, and observations in
         between use the CNN when their mean resolving power is at least
-        ``resolving_power_cut``. Observation summaries are concatenated and
-        fused to ``output`` features. With PCA, wavelength locality has already
-        been removed, so a single MLP is used instead. The selected embedding is
-        trained jointly with the posterior estimator across SNPE rounds.
+        ``resolving_power_cut``. By default, the per-observation summaries are
+        concatenated directly and layer-normalized, producing
+        ``n_observations * hidden`` conditioning features. Set
+        ``mode="projected"`` to apply the previous learned fusion layer and use
+        ``output`` to configure its output dimension. With PCA, wavelength
+        locality has already been removed, so a single MLP is used instead. The
+        selected embedding is trained jointly with the posterior estimator
+        across SNPE rounds.
 
         If this method is not called, SBI receives an identity embedding.
         """
@@ -889,7 +916,20 @@ class Retrieval:
         pooling_bins = self._positive_embedding_integer(
             pooling_bins, "pooling_bins"
         )
-        output = self._positive_embedding_integer(output, "output")
+        mode = str(mode).lower()
+        if mode not in {"concatenate", "projected"}:
+            raise ValueError(
+                "Embedding mode must be 'concatenate' or 'projected'."
+            )
+        if mode == "concatenate":
+            if output is not None:
+                raise ValueError(
+                    "Embedding output is only configurable in mode='projected'."
+                )
+        else:
+            output = 128 if output is None else self._positive_embedding_integer(
+                output, "output"
+            )
         mlp_below = self._positive_embedding_integer(mlp_below, "mlp_below")
         cnn_above = self._positive_embedding_integer(cnn_above, "cnn_above")
         resolving_power_cut = self._validate_positive_floor(
@@ -902,6 +942,7 @@ class Retrieval:
             "hidden": hidden,
             "channels": list(channels),
             "pooling_bins": pooling_bins,
+            "mode": mode,
             "output": output,
             "mlp_below": mlp_below,
             "cnn_above": cnn_above,
@@ -910,6 +951,33 @@ class Retrieval:
         if hasattr(self, "obs") and not self._pca_enabled():
             self._ensure_observation_resolving_power()
         return self
+
+    def _warn_if_embedding_width_is_small(self):
+        config = getattr(self, "embedding_config", None)
+        n_parameters = len(getattr(self, "parameters", {}))
+        n_observations = (
+            1
+            if self._pca_enabled()
+            else len(getattr(self, "obs", {}))
+        )
+        concatenated_width = (
+            n_observations * config["hidden"] if config is not None else 0
+        )
+        if (
+            config is not None
+            and n_parameters
+            and n_observations
+            and concatenated_width < 2 * n_parameters
+        ):
+            warnings.warn(
+                f"Embedding concatenated width N*hidden={n_observations}*"
+                f"{config['hidden']}={concatenated_width} is smaller than twice "
+                f"the number of retrieval parameters ({2 * n_parameters} for "
+                f"{n_parameters} parameters). Consider N*hidden >= "
+                f"{2 * n_parameters}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     @classmethod
     def _embedding_channels(cls, channels):
@@ -1175,15 +1243,15 @@ class Retrieval:
             self.posteriors.append(posterior)
             proposal = self._next_proposal(posterior, alpha)
             self.proposals.append(proposal)
+            self.completed_rounds = round_index + 1
+            self.loss_val = self.inference._summary["best_validation_loss"]
+            self._checkpoint(output_dir, "retrieval.pkl")
             if save_posterior_samples:
                 self._save_posterior_samples(
                     output_dir=output_dir,
                     posterior=posterior,
                     round_index=round_index,
                 )
-            self.completed_rounds = round_index + 1
-            self.loss_val = self.inference._summary["best_validation_loss"]
-            self._checkpoint(output_dir, "retrieval.pkl")
 
     def run_ensemble(
         self,
