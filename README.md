@@ -15,13 +15,10 @@ plotting, PCA, and post-processing, see [docs/detailed_guide.md](docs/detailed_g
 
 https://github.com/user-attachments/assets/e736857e-7627-4e7a-88d8-efe77176fff3
 
-**Round-1 posterior training, epochs 1–500 of 635 (24 fps).** Blue shows
+**Round-1 posterior training, epochs 1–500.** Blue shows
 1,000 samples per epoch from the learned 10-parameter posterior. The upper-right
 panel shows the median noiseless spectrum and central 68.27% and 99.73%
-posterior-predictive bands against the observed synthetic spectrum. This seeded
-replay reproduced the original epoch-by-epoch training and validation losses
-within numerical tolerances. See the
-[experiment details](docs/detailed_guide.md#posterior-training-movie).
+posterior-predictive bands against the observed synthetic spectrum.
 
 ## Install
 
