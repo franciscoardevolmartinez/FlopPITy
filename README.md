@@ -11,6 +11,18 @@ This README is the shortest path to running a retrieval. For all options,
 ARCiS details, binary/multi-component retrievals, output files, resuming,
 plotting, PCA, and post-processing, see [docs/detailed_guide.md](docs/detailed_guide.md).
 
+## Posterior Training in Action
+
+https://github.com/user-attachments/assets/e736857e-7627-4e7a-88d8-efe77176fff3
+
+**Round-1 posterior training, epochs 1–500 of 635 (24 fps).** Blue shows
+1,000 samples per epoch from the learned 10-parameter posterior. The upper-right
+panel shows the median noiseless spectrum and central 68.27% and 99.73%
+posterior-predictive bands against the observed synthetic spectrum. This seeded
+replay reproduced the original epoch-by-epoch training and validation losses
+within numerical tolerances. See the
+[experiment details](docs/detailed_guide.md#posterior-training-movie).
+
 ## Install
 
 FlopPITy supports Python `>=3.10, <3.13`.
